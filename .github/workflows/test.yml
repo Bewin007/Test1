@@ -3,6 +3,11 @@ name: Test
 on:
   pull_request:
   push:
+    branches:
+      - '**'
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -13,6 +18,40 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
-      - run: npm test
-      - run: npm audit --audit-level=high
+      - name: Install dependencies
+        id: install
+        continue-on-error: true
+        run: npm ci
+      - name: Run tests
+        id: tests
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        run: npm test
+      - name: Audit dependencies
+        id: audit
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        run: npm audit --audit-level=high
+      - name: Summarize checks
+        if: always()
+        env:
+          INSTALL_RESULT: ${{ steps.install.outcome }}
+          TEST_RESULT: ${{ steps.tests.outcome }}
+          AUDIT_RESULT: ${{ steps.audit.outcome }}
+        run: |
+          {
+            echo "## Test workflow results"
+            echo "- npm ci: ${INSTALL_RESULT}"
+            echo "- npm test: ${TEST_RESULT}"
+            echo "- npm audit --audit-level=high: ${AUDIT_RESULT}"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Fail if any check failed
+        if: always()
+        env:
+          INSTALL_RESULT: ${{ steps.install.outcome }}
+          TEST_RESULT: ${{ steps.tests.outcome }}
+          AUDIT_RESULT: ${{ steps.audit.outcome }}
+        run: |
+          if [ "$INSTALL_RESULT" != "success" ] || [ "$TEST_RESULT" != "success" ] || [ "$AUDIT_RESULT" != "success" ]; then
+            exit 1
+          fi

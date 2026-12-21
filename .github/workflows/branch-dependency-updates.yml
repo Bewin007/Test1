@@ -1,0 +1,177 @@
+name: Branch dependency updates
+
+on:
+  push:
+    branches:
+      - '**'
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  list-branches:
+    runs-on: ubuntu-latest
+    outputs:
+      branches: ${{ steps.list.outputs.branches }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select branches to scan
+        id: list
+        shell: bash
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            if [[ "$GITHUB_REF_NAME" == automation/dependency-audit/* ]]; then
+              branches='[]'
+            else
+              branches="$(jq -Rn --arg branch "$GITHUB_REF_NAME" '[$branch]')"
+            fi
+          else
+            branches="$(git for-each-ref --format='%(refname:strip=3)' refs/remotes/origin \
+              | jq -R -s -c 'split("\n") | map(select(length > 0 and . != "HEAD" and (startswith("automation/dependency-audit/") | not)))')"
+          fi
+          echo "branches=$branches" >> "$GITHUB_OUTPUT"
+
+  update-dependencies:
+    needs: list-branches
+    if: ${{ needs.list-branches.outputs.branches != '[]' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(needs.list-branches.outputs.branches) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        id: install
+        continue-on-error: true
+        run: npm ci --no-audit
+      - name: Apply available security updates
+        id: update
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          BRANCH: ${{ matrix.branch }}
+        run: |
+          set +e
+          npm audit --json > "$RUNNER_TEMP/audit-before.json"
+          audit_status=$?
+          set -e
+
+          if [ "$audit_status" -eq 0 ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No vulnerable dependencies found on \`${BRANCH}\`." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if ! node -e "const fs = require('node:fs'); const report = JSON.parse(fs.readFileSync(process.argv[1], 'utf8')); process.exit(Object.keys(report.vulnerabilities || {}).length > 0 ? 0 : 1)" "$RUNNER_TEMP/audit-before.json"; then
+            echo "npm audit failed without returning vulnerability details." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          echo "Vulnerabilities found on \`${BRANCH}\`; applying npm's available fixes." >> "$GITHUB_STEP_SUMMARY"
+          node -e 'const fs = require("node:fs"); const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); for (const [name, vulnerability] of Object.entries(report.vulnerabilities || {})) console.log("- " + name + ": " + vulnerability.severity + "; fix available: " + Boolean(vulnerability.fixAvailable))' "$RUNNER_TEMP/audit-before.json" >> "$GITHUB_STEP_SUMMARY"
+          npm audit fix --force
+
+          if [ -z "$(git status --porcelain -- package.json package-lock.json npm-shrinkwrap.json)" ]; then
+            echo "Audit reported vulnerabilities, but no dependency manifest or lockfile changes were produced." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Test updated dependencies
+        id: tests
+        if: steps.update.outcome == 'success' && steps.update.outputs.changed == 'true'
+        continue-on-error: true
+        run: |
+          npm ci --no-audit
+          npm test
+      - name: Verify updated dependency audit
+        id: audit
+        if: steps.tests.outcome == 'success'
+        continue-on-error: true
+        run: npm audit --audit-level=low
+      - name: Report branch result
+        if: always()
+        env:
+          BRANCH: ${{ matrix.branch }}
+          INSTALL_RESULT: ${{ steps.install.outcome }}
+          UPDATE_RESULT: ${{ steps.update.outcome }}
+          UPDATE_NEEDED: ${{ steps.update.outputs.changed }}
+          TEST_RESULT: ${{ steps.tests.outcome }}
+          AUDIT_RESULT: ${{ steps.audit.outcome }}
+        run: |
+          {
+            echo "## Dependency scan: \`${BRANCH}\`"
+            echo "- Install: ${INSTALL_RESULT}"
+            echo "- Vulnerability update: ${UPDATE_RESULT}"
+            echo "- Update produced changes: ${UPDATE_NEEDED:-no}"
+            echo "- Tests: ${TEST_RESULT}"
+            echo "- Final audit: ${AUDIT_RESULT}"
+            if [ "$INSTALL_RESULT" != "success" ] || [ "$UPDATE_RESULT" = "failure" ] || [ "$TEST_RESULT" = "failure" ] || [ "$AUDIT_RESULT" = "failure" ]; then
+              echo ""
+              echo "No pull request was opened because a required check failed. See the failed step logs above."
+            elif [ "$UPDATE_NEEDED" = "true" ]; then
+              echo ""
+              echo "All checks passed. A pull request will be created against \`${BRANCH}\` for manual review."
+            else
+              echo ""
+              echo "No vulnerable dependency update was needed."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Create or update branch-specific pull request
+        id: pull-request
+        if: steps.update.outcome == 'success' && steps.update.outputs.changed == 'true' && steps.tests.outcome == 'success' && steps.audit.outcome == 'success'
+        continue-on-error: true
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          base: ${{ matrix.branch }}
+          branch: automation/dependency-audit/${{ matrix.branch }}
+          delete-branch: false
+          title: 'Fix vulnerable dependencies on ${{ matrix.branch }}'
+          body: |
+            Automated dependency security update targeting `${{ matrix.branch }}`.
+
+            The dependency update passed `npm ci`, `npm test`, and `npm audit --audit-level=low`.
+
+            Please review and merge this pull request manually.
+      - name: Report pull request result
+        if: always()
+        env:
+          UPDATE_NEEDED: ${{ steps.update.outputs.changed }}
+          PULL_REQUEST_RESULT: ${{ steps.pull-request.outcome }}
+        run: |
+          if [ "$UPDATE_NEEDED" = "true" ]; then
+            echo "- Pull request action: ${PULL_REQUEST_RESULT}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Mark branch scan failed
+        if: always()
+        env:
+          INSTALL_RESULT: ${{ steps.install.outcome }}
+          UPDATE_RESULT: ${{ steps.update.outcome }}
+          UPDATE_NEEDED: ${{ steps.update.outputs.changed }}
+          TEST_RESULT: ${{ steps.tests.outcome }}
+          AUDIT_RESULT: ${{ steps.audit.outcome }}
+          PULL_REQUEST_RESULT: ${{ steps.pull-request.outcome }}
+        run: |
+          if [ "$INSTALL_RESULT" != "success" ] || [ "$UPDATE_RESULT" = "failure" ] || [ "$TEST_RESULT" = "failure" ] || [ "$AUDIT_RESULT" = "failure" ]; then
+            exit 1
+          fi
+          if [ "$UPDATE_NEEDED" = "true" ] && [ "$PULL_REQUEST_RESULT" != "success" ]; then
+            exit 1
+          fi
