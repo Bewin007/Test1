@@ -1,0 +1,17 @@
+{
+  "name": "dependency-update-demo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A small app for testing dependency vulnerability updates",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "lodash": "4.17.20"
+  }
+}
